@@ -50,7 +50,7 @@ say "dockless install (dry-run=$DRY_RUN) root=$DOCKLESS_ROOT"
 # 预检在下载/安装前 fail-fast。
 # 大盘自动选择（S4 延伸）：镜像/容器状态可能几十 GB，默认放可用空间最大的
 # 候选数据盘，而不是盲目用 $HOME。UDOCKER_DIR 显式设置时尊重用户。
-if [ -z "$UDOCKER_DIR" ]; then
+if [ -z "${UDOCKER_DIR:-}" ]; then
   _best_dir="$HOME/.udocker"; _best_kb=0
   for _cand in ${DOCKLESS_DATA_ROOT:+"$DOCKLESS_DATA_ROOT"} /root/autodl-tmp /data /mnt/data "$HOME"; do
     [ -d "$_cand" ] && [ -w "$_cand" ] || continue
