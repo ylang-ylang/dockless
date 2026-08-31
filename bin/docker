@@ -68,6 +68,15 @@ case "$1" in
     shift
     exec "$DOCKLESS_ROOT/bin/dockless-compose" "$@"
     ;;
+  run)
+    # S1/S2：run 走 dockless.run 拦截（--rm 护栏、--name 校验、--hostenv 白名单重写），
+    # 其余参数透传 udocker。见 dockless/run.py。
+    shift
+    DOCKLESS_UDOCKER="$UDOCKER_BIN" \
+    DOCKLESS_ALLOW_ROOT="$([ "$(id -u)" -eq 0 ] && echo 1 || echo 0)" \
+    PYTHONPATH="$DOCKLESS_ROOT" \
+      exec python3 -m dockless.run "$@"
+    ;;
 esac
 
 cmd="$1"
