@@ -29,11 +29,16 @@ docker compose down   # ③ 停栈
 
 安装器检测链（`./install.sh --dry-run` 可只跑检测层看计划）：
 
+0. **前置预检**：UDOCKER_DIR 所在盘剩余空间 ≥ DOCKLESS_MIN_FREE_GB（默认 5G，
+   不足 fail-fast；gpu8 教训：root 盘 30G 曾撑爆，把 UDOCKER_DIR 指到大盘）；
+   root 下探测 CAP_MKNOD（hooks 设备节点需要，缺失 warn）；
 1. `python3` 缺失 → `apt install python3 python3-pip`（root 或 sudo）；
 2. 本机已有真实 docker → **warn**（dockless 会 shadow PATH，docker 主机不需要它）；
-3. `pip install udocker`（离线失败 → 把 udocker 发行包放入 `vendor/` 兜底）；
-4. 引擎包离线安装：`UDOCKER_TARBALL=vendor/udocker-englib-1.2.11.tar.gz udocker install`
-   （**不需要外网**，这正是 vendor/ 里放 46MB tarball 的原因）；
+3. `pip install udocker`（默认源失败自动回退 DOCKLESS_PIP_INDEX 清华镜像；
+   离线失败 → 把 udocker 发行包放入 `vendor/` 兜底）；
+4. 引擎包多源安装：`vendor/` 离线 tarball → `DOCKLESS_ENGINE_URL` →
+   `udocker --version` 声明的官方 tarball URL（SSOT，版本跟随）→ 在线
+   `udocker install`（已知慢源 ~30KB/s，最后兜底）；
 5. `bin/docker`、`bin/dockless-compose` 软链到 `~/.local/bin`；
 6. 验收：`docker --help` 必须退出 0。
 
@@ -54,7 +59,27 @@ docker compose down   # ③ 停栈
 `run create ps rm rmi pull search images load import verify setup install version help names`
 —— root 下自动加 `--allow-root`。
 
-### 不支持项：**fail-fast 承诺**
+`run` 走 `dockless/run.py` 拦截（语义护栏 + env 白名单），其余子命令直传。
+
+## 踩坑固化：udocker 语义差异速查（gpu8 复盘 S5）
+
+以下差异全部在 gpu8 全部署中实测踩过，dockless 已处理或登记。**按 docker
+心智操作 udocker 会出事**；先查这张表：
+
+| docker 心智 | udocker 实际 | dockless 处理 |
+|---|---|---|
+| `run --rm` 创建临时容器、退出即删 | **对已存在容器会删除其容器元数据**（曾误删 pg17 容器，数据因 bind-mount 无损） | run 护栏 fail-fast（S1）：--rm 目标为已存在容器 → 报错退出；一次性命令用镜像名仍放行 |
+| `run --name x` | 仅 create 支持，run 报 invalid container name | run 护栏 fail-fast 并提示 create 用法（S1） |
+| `exec` 进容器执行 | 1.3.17 无 exec | fail-fast；容器内命令用一次性 `udocker run --rm <image> <cmd>`（服务容器内操作用 `--entrypoint` 一次性实例） |
+| `--hostenv`（udocker 特有） | 全量透传宿主环境变量 | 白名单化：仅透传 `DOCKLESS_HOSTENV_ALLOWLIST`（默认空），其余用 `-e/--env` 显式传入（S2）。背景：TZ=Asia/Shanghai 传染进 postgres 曾致 hatchet seed UTC 校验 panic |
+| `-e NAME` 透传宿主同名变量 | 不支持 | fail-fast，要求显式 `KEY=VAL`（S2） |
+| `-p 8080:80` 端口映射 | 仅 host 网络直 bind，无 NAT（--publish 仅 Rn/runc 模式） | 透传提示；compose 端口收敛为容器内端口=宿主端口 |
+| HEALTHCHECK 指令 | 被忽略 | 宿主侧一次性探测：`udocker run --rm IMG pg_isready -h 127.0.0.1` / `rabbitmq-diagnostics -q ping` |
+| restart 策略/守护 | 无守护进程 | setsid + pidfile + 外部 watchdog（lifecycle 规划中，S6） |
+| Docker Hub 拉镜像 | 直连被墙 | 用 daocloud 镜像（docker.m.daocloud.io），manifest 与 Hub 逐层 digest 一致 |
+| root 下运行 | 拒绝，需 --allow-root | install/bin 自动加（gpu8 仅 root 用户场景） |
+
+## 不支持项：**fail-fast 承诺**
 
 以下一律响亮报错退出非零，**绝不静默降级、绝不假装成功**：
 
@@ -124,12 +149,13 @@ compose 的声明被拆成 docker 对象模型的四层，逐层映射到 udocke
 ## 目录结构
 
 ```
-install.sh                    # 安装器（python3/udocker 检测、引擎离线安装、PATH 注册）
-bin/docker                    # docker drop-in 路由骨架（compose → dockless-compose，其余 → udocker）
+install.sh                    # 安装器（预检：磁盘/CAP_MKNOD；python3/udocker 检测、引擎多源安装、PATH 注册）
+bin/docker                    # docker drop-in 路由骨架（compose → dockless-compose，run → dockless.run，其余 → udocker）
 bin/dockless-compose          # compose 子集路由（子集内"未实现"，子集外 fail-fast）
 dockless/__init__.py          # 包说明 + 四层语义模型契约（LAYER_MODEL）
 dockless/compose_parser.py    # compose YAML → 四层语义模型（骨架）
 dockless/runtime.py           # image/container 层 udocker 封装（骨架）
+dockless/run.py               # docker run 拦截：--rm/--name 语义护栏（S1）+ env 白名单重写（S2）
 dockless/lifecycle.py         # network/volume 层 + up/down 编排（骨架）
 hooks/postgres.sh             # per-image hook 样例（源自 gpu8 chroot-poc 脚本集）
 vendor/udocker-englib-1.2.11.tar.gz  # 引擎包，离线安装用（udocker install）
@@ -142,6 +168,9 @@ quirk」组合的既定模式：**镜像不动，quirk 由 hook 注入**。
 ## 下一步（shim 核心）
 
 1. `compose_parser`：YAML → 四层模型（含 `${VAR}` 插值、ports/volumes 归一化）；
-2. `runtime`：udocker 子进程封装 + run flag 翻译表 + `-d` setsid/pidfile；
-3. `lifecycle`：depends_on 拓扑排序 + healthcheck 轮询 + up/down 状态机；
+2. `runtime`：udocker 子进程封装 + run flag 翻译表补全 + `-d` setsid/pidfile
+   （run 拦截已就位：护栏与 env 白名单见 dockless/run.py）；
+3. `lifecycle`：depends_on 拓扑排序 + healthcheck 轮询 + up/down 状态机 +
+   watchdog/restart 语义（S6 恢复力：gpu8 上 pg/rmq 已用 setsid+pidfile+外部
+   watchdog 模式，此处收口为通用实现）；
 4. 把 `bin/docker` / `bin/dockless-compose` 两张路由表里的 TODO 逐个接上实现。
