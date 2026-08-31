@@ -15,7 +15,6 @@
 set -euo pipefail
 
 DOCKLESS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENGINE_TARBALL="$(ls "$DOCKLESS_ROOT"/vendor/udocker-englib-*.tar.gz 2>/dev/null | head -1 || true)"
 DRY_RUN=0
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
@@ -30,6 +29,17 @@ run() {
   else
     "$@"
   fi
+}
+
+# pip 安装 udocker：默认源失败后回退镜像源（S3 慢源与墙：
+# gpu8 实测 files.pythonhosted.org 仅 ~12KB/s，清华镜像 7-9 分钟完成）
+PIP_INDEX_FALLBACK="${DOCKLESS_PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+pip_install_udocker() {
+  if run "$PYTHON" -m pip install --user udocker; then
+    return 0
+  fi
+  warn "默认 pip 源安装失败，回退镜像: $PIP_INDEX_FALLBACK（可 DOCKLESS_PIP_INDEX 覆盖）"
+  run "$PYTHON" -m pip install --user -i "$PIP_INDEX_FALLBACK" udocker
 }
 
 say "dockless install (dry-run=$DRY_RUN) root=$DOCKLESS_ROOT"
@@ -70,12 +80,12 @@ fi
 if [ -n "$UDOCKER_BIN" ]; then
   say "ok: udocker = $UDOCKER_BIN"
 else
-  warn "未发现 udocker，尝试 pip 安装（离线环境将失败，见 vendor 兜底说明）"
+  warn "未发现 udocker，尝试 pip 安装（默认源失败自动回退镜像，见 S3）"
   if command -v pip3 >/dev/null 2>&1; then
-    run "$PYTHON" -m pip install --user udocker
+    pip_install_udocker
   else
     warn "pip3 缺失，尝试 python3 -m pip"
-    run "$PYTHON" -m pip install --user udocker
+    pip_install_udocker
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
     # dry-run：未真正安装，假设成功，继续打印后续计划
@@ -98,14 +108,52 @@ else
   fi
 fi
 
-# ---------------------------------------------------- 4. 引擎包离线安装
+# ---------------------------------------------------- 4. 引擎包（多源下载，S3 慢源与墙）
+# 优先级：vendor/ 本地离线包 → DOCKLESS_ENGINE_URL（本地路径或 URL）
+#   → udocker --version 声明的官方 tarball URL（SSOT，版本跟随 udocker）
+#   → 在线 udocker install（已知慢源 ~30KB/s，最后兜底）
+fetch_engine_tarball() {
+  local src="$1" dst
+  case "$src" in
+    http://*|https://*)
+      if command -v curl >/dev/null 2>&1; then
+        mkdir -p "$DOCKLESS_ROOT/vendor"
+        dst="$DOCKLESS_ROOT/vendor/udocker-englib-downloaded.tar.gz"
+        say "下载引擎包: $src"
+        run curl -fL --retry 3 --connect-timeout 15 -o "$dst" "$src" || return 1
+        echo "$dst"
+      else
+        warn "curl 不可用，跳过 URL 源: $src"
+        return 1
+      fi
+      ;;
+    *) echo "$src" ;;
+  esac
+}
+
+ENGINE_TARBALL="${ENGINE_TARBALL:-}"
+if [ -z "$ENGINE_TARBALL" ]; then
+  ENGINE_TARBALL="$(ls "$DOCKLESS_ROOT"/vendor/udocker-englib-*.tar.gz 2>/dev/null | head -1 || true)"
+fi
+if [ -z "$ENGINE_TARBALL" ] && [ -n "${DOCKLESS_ENGINE_URL:-}" ]; then
+  ENGINE_TARBALL="$(fetch_engine_tarball "$DOCKLESS_ENGINE_URL" || true)"
+fi
+if [ -z "$ENGINE_TARBALL" ]; then
+  # udocker --version 会打印它期望的 englib tarball URL（官方源，国内可能 <100KB/s）
+  OFFICIAL_URLS="$("${UDOCKER_BIN:-udocker}" --version 2>/dev/null | sed -n 's/^tarball: //p' || true)"
+  for url in $OFFICIAL_URLS; do
+    say "尝试官方引擎包源: $url"
+    ENGINE_TARBALL="$(fetch_engine_tarball "$url" || true)"
+    [ -n "$ENGINE_TARBALL" ] && break
+  done
+fi
 if [ -n "$ENGINE_TARBALL" ]; then
   say "引擎包离线安装: UDOCKER_TARBALL=$ENGINE_TARBALL udocker install"
   if [ "$DRY_RUN" -eq 0 ]; then
     UDOCKER_TARBALL="$ENGINE_TARBALL" "${UDOCKER_BIN:-udocker}" install
   fi
 else
-  warn "vendor/ 下没有 udocker-englib-*.tar.gz，跳过引擎离线安装；将尝试在线 udocker install"
+  warn "vendor/ 无引擎包、DOCKLESS_ENGINE_URL 与官方源均不可达；回退在线 udocker install（已知慢源 ~30KB/s）"
   run "${UDOCKER_BIN:-udocker}" install
 fi
 
