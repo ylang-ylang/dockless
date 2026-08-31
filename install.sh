@@ -48,7 +48,18 @@ say "dockless install (dry-run=$DRY_RUN) root=$DOCKLESS_ROOT"
 # gpu8 复盘：root 盘仅 30G 被 4 个 venv（~26G）撑爆，部署被迫迁到数据盘
 # /root/autodl-tmp（2TB）。装到一半才爆盘是典型「资源预估缺失」事故，
 # 预检在下载/安装前 fail-fast。
-UDOCKER_DIR="${UDOCKER_DIR:-$HOME/.udocker}"
+# 大盘自动选择（S4 延伸）：镜像/容器状态可能几十 GB，默认放可用空间最大的
+# 候选数据盘，而不是盲目用 $HOME。UDOCKER_DIR 显式设置时尊重用户。
+if [ -z "$UDOCKER_DIR" ]; then
+  _best_dir="$HOME/.udocker"; _best_kb=0
+  for _cand in ${DOCKLESS_DATA_ROOT:+"$DOCKLESS_DATA_ROOT"} /root/autodl-tmp /data /mnt/data "$HOME"; do
+    [ -d "$_cand" ] && [ -w "$_cand" ] || continue
+    _kb="$(df -Pk "$_cand" 2>/dev/null | awk 'NR==2 {print $4}')"
+    [ -n "$_kb" ] && [ "$_kb" -gt "$_best_kb" ] && { _best_kb="$_kb"; _best_dir="$_cand/.udocker"; }
+  done
+  UDOCKER_DIR="$_best_dir"
+  say "UDOCKER_DIR 自动选择: $UDOCKER_DIR（可用 $((_best_kb / 1024 / 1024))G；DOCKLESS_DATA_ROOT 或 UDOCKER_DIR 可覆盖）"
+fi
 MIN_FREE_GB="${DOCKLESS_MIN_FREE_GB:-5}"
 # UDOCKER_DIR 可能尚不存在：取其最近存在的祖先做 df 目标
 _disk_path="$UDOCKER_DIR"
