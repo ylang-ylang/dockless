@@ -32,6 +32,6 @@ hook_apply() {
 }
 
 hook_env() {
-  echo "POSTGRES_PASSWORD=pocpass"
+  echo "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
   echo "PGDATA=/data"
 }
