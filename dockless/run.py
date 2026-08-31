@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""dockless.run — `docker run` 拦截：语义护栏后透传 udocker。
+"""dockless.run — `docker run` 拦截：语义护栏 + env 白名单后透传 udocker。
 
 复盘来源（gpu8 全部署复盘，结构问题见 ego-anno@WTs/docs/native-deploy-proposal.md）：
 - S1 容器语义缺失：udocker `run --rm` 遇到**已存在容器**会在退出时删除该容器
   元数据（gpu8 曾误删 pg17 容器，数据因 bind-mount 无损）；`--name` 仅 create
   支持，run 传 --name 报 invalid container name。本模块在透传前 fail-fast，
   把 docker 心智与 udocker 语义的差异变成响亮报错而非静默误操作。
+- S2 环境污染传染：`--hostenv` 全量透传宿主环境变量（TZ=Asia/Shanghai 曾传染
+  进 postgres 容器，导致 hatchet seed DATABASE_ENFORCE_UTC_TIMEZONE panic）。
+  本模块把 --hostenv 替换为显式白名单 DOCKLESS_HOSTENV_ALLOWLIST（默认空：
+  一个宿主变量都不传），容器需要的变量用 -e/--env 显式给出。
 
 用法（由 bin/docker 调用；bash 侧负责解析 udocker 路径与 root 判定）：
     DOCKLESS_UDOCKER=<udocker> DOCKLESS_ALLOW_ROOT=0|1 \
         PYTHONPATH=<repo> python3 -m dockless.run <docker run 的全部参数>
 
-除护栏涉及的参数外，其余参数原样透传 udocker（保持骨架透传语义）。
+除 env 相关参数与护栏外，其余参数原样透传 udocker（保持骨架透传语义）。
 """
 
 from __future__ import annotations
@@ -158,13 +162,90 @@ def guard_run(flags: dict[str, list[str]], image: str | None) -> None:
         sys.exit(2)
 
 
+def _read_env_file(path: str) -> list[str]:
+    """docker --env-file：每行 KEY=VAL，# 注释，容忍 export 前缀。"""
+    if not os.path.isfile(path):
+        sys.stderr.write(f"dockless: --env-file {path} 不存在。fail-fast。\n")
+        sys.exit(2)
+    out: list[str] = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" in line:
+                out.append(line)
+    return out
+
+
+def rewrite_env_args(flags: dict[str, list[str]]) -> list[str]:
+    """S2：--hostenv → 显式白名单；-e/--env/--env-file → --env=KEY=VAL 列表。
+
+    返回 udocker 可用的 env 参数，并原地移除已消费的 flag 键。
+    """
+    env_pairs: list[str] = []
+    for key in ("-e", "--env"):
+        for value in flags.pop(key, []):
+            if "=" in value:
+                env_pairs.append(value)
+            else:
+                # docker 语义 -e NAME 是透传宿主同名变量；udocker 不支持，
+                # 且隐式宿主透传正是 S2 环境污染的根源 —— fail-fast。
+                sys.stderr.write(
+                    f"dockless: -e/--env {value} 不带 '='（docker 语义是透传宿主同名"
+                    "变量，udocker 不支持）。\n"
+                    "dockless: 请显式给出 KEY=VAL；宿主变量隐式透传属于环境污染，"
+                    "不支持。fail-fast。\n"
+                )
+                sys.exit(2)
+    for path in flags.pop("--env-file", []):
+        env_pairs.extend(_read_env_file(path))
+    if "--hostenv" in flags:
+        flags.pop("--hostenv")
+        allow = os.environ.get("DOCKLESS_HOSTENV_ALLOWLIST", "").split()
+        for key in allow:
+            value = os.environ.get(key)
+            if value is not None:
+                env_pairs.append(f"{key}={value}")
+        shown = "（空：默认一个宿主变量都不传）" if not allow else " ".join(allow)
+        sys.stderr.write(
+            "dockless: --hostenv 已替换为显式白名单（S2 环境污染，TZ 曾传染致"
+            f"hatchet seed panic）：仅透传 DOCKLESS_HOSTENV_ALLOWLIST={shown}；"
+            "其余变量用 -e/--env 显式传入。\n"
+        )
+    return [f"--env={pair}" for pair in env_pairs]
+
+
+def _filter_consumed(args: list[str]) -> list[str]:
+    """从原始参数中剔除 rewrite_env_args 已消费的 token（含其值）。"""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--env", "--env-file"):
+            i += 2  # 值 token 一并跳过（split_run_args 同样消费了它）
+            continue
+        if a.startswith("-e") or a.startswith("--env=") or a.startswith("--env-file="):
+            i += 1
+            continue
+        if a == "--hostenv":
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def main() -> int:
     args = sys.argv[1:]
     flags, positionals = split_run_args(args)
     guard_run(flags, positionals[0] if positionals else None)  # S1
+    env_args = rewrite_env_args(flags)                          # S2
     udocker = os.environ.get("DOCKLESS_UDOCKER", "udocker")
     allow_root = ["--allow-root"] if os.environ.get("DOCKLESS_ALLOW_ROOT") == "1" else []
-    cmd = [udocker, *allow_root, "run", *args]
+    cmd = [udocker, *allow_root, "run", *env_args, *_filter_consumed(args)]
     os.execvp(cmd[0], cmd)  # 替换进程，保持 drop-in 语义
     return 127  # execvp 失败时到达（理论上不会）
 
