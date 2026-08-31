@@ -44,6 +44,36 @@ pip_install_udocker() {
 
 say "dockless install (dry-run=$DRY_RUN) root=$DOCKLESS_ROOT"
 
+# ------------------------------------------------------- 0. 前置预检（S4 资源预估缺失）
+# gpu8 复盘：root 盘仅 30G 被 4 个 venv（~26G）撑爆，部署被迫迁到数据盘
+# /root/autodl-tmp（2TB）。装到一半才爆盘是典型「资源预估缺失」事故，
+# 预检在下载/安装前 fail-fast。
+UDOCKER_DIR="${UDOCKER_DIR:-$HOME/.udocker}"
+MIN_FREE_GB="${DOCKLESS_MIN_FREE_GB:-5}"
+# UDOCKER_DIR 可能尚不存在：取其最近存在的祖先做 df 目标
+_disk_path="$UDOCKER_DIR"
+while [ ! -e "$_disk_path" ] && [ "$_disk_path" != "/" ]; do
+  _disk_path="$(dirname "$_disk_path")"
+done
+_avail_kb="$(df -Pk "$_disk_path" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+if [ -n "$_avail_kb" ]; then
+  _avail_gb=$((_avail_kb / 1024 / 1024))
+  if [ "$_avail_gb" -lt "$MIN_FREE_GB" ]; then
+    die "磁盘空间不足：UDOCKER_DIR=$UDOCKER_DIR 所在盘仅 ${_avail_gb}G 可用（要求 ≥ ${MIN_FREE_GB}G，DOCKLESS_MIN_FREE_GB 可调）。gpu8 教训：root 盘 30G 曾撑爆；请把 UDOCKER_DIR 指到大盘（如 /root/autodl-tmp/udocker3）。"
+  fi
+  say "ok: 磁盘 ${_avail_gb}G 可用（UDOCKER_DIR=$UDOCKER_DIR，阈值 ${MIN_FREE_GB}G）"
+else
+  warn "无法读取磁盘剩余空间（df 失败），跳过磁盘预检"
+fi
+# 能力检测：CAP_MKNOD（hooks/*.sh 的 mknod 设备节点需要；缺失时 warn 而非 fail，
+# 因为不是所有镜像都需要设备节点）
+if [ "$(id -u)" -eq 0 ]; then
+  _capeff="$(awk '/^CapEff:/ {print $2}' /proc/self/status 2>/dev/null)"
+  if [ -n "$_capeff" ] && [ $((0x$_capeff & (1 << 27))) -eq 0 ]; then
+    warn "缺少 CAP_MKNOD：需要设备节点的镜像（如 postgres 的 null/random/urandom）hook 会失败；可给容器方案换 chroot 或调整 hook"
+  fi
+fi
+
 # ---------------------------------------------------------------- 1. python3
 if command -v python3 >/dev/null 2>&1; then
   say "ok: python3 = $(command -v python3) ($(python3 --version 2>&1))"
